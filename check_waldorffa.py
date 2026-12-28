@@ -3,19 +3,23 @@
 Sprawdza wolne miejsca na szkoleniu "Kolekcja" (sekcja "Szkolenia kolekcjonerskie")
 na Strzelnicy Waldorffa na braterstwo.eu i wysyła powiadomienie push przez ntfy.sh.
 
-Zmienne środowiskowe (w GitHub Actions ustawiane jako Secrets):
+Działa w pętli: sprawdza stronę co CHECK_INTERVAL sekund (domyślnie 120), aż do przerwania (Ctrl+C).
+Musi działać na komputerze lub serwerze, który jest włączony. GitHub Actions nie nadaje się
+do sprawdzania co 2 minuty (najkrótszy harmonogram to 5 minut, a uruchomienia bywają opóźnione).
+
+Zmienne środowiskowe:
   BRATERSTWO_EMAIL     - e-mail do logowania na braterstwo.eu
   BRATERSTWO_PASSWORD  - hasło do braterstwa
   NTFY_TOPIC           - nazwa tematu w aplikacji ntfy (trudna do zgadnięcia)
 Opcjonalne:
   NTFY_SERVER          - domyślnie https://ntfy.sh
-  TEST_NOTIFY=1        - wyślij testowe powiadomienie z aktualnym stanem, nawet bez wolnych miejsc
-  SCHEDULE             - cron, który uruchomił workflow (github.event.schedule); służy do
-                         pomijania uruchomień niepasujących do aktualnej strefy czasowej (czas letni/zimowy)
+  TEST_NOTIFY=1        - wysyłaj powiadomienie z aktualnym stanem także gdy brak wolnych miejsc
+  CHECK_INTERVAL       - co ile sekund sprawdzać (domyślnie 120)
 """
 import os
 import re
 import sys
+import time
 from datetime import datetime
 from zoneinfo import ZoneInfo
 
@@ -26,29 +30,19 @@ BASE = "https://braterstwo.eu"
 LOCATION_KEYWORD = "Waldorffa"
 SECTION_ID = "kolekcja"
 WARSAW = ZoneInfo("Europe/Warsaw")
-
-# Dwa harmonogramy z workflow: zimowy (UTC+1) i letni (UTC+2) -> zawsze 8:07, 11:07, 14:07, 17:07, 20:07 w Warszawie
-CRON_WINTER = "7 7,10,13,16,19 * * *"
-CRON_SUMMER = "7 6,9,12,15,18 * * *"
+CHECK_INTERVAL = int(os.environ.get("CHECK_INTERVAL", "300"))
+USER_AGENT = "Mozilla/5.0 (osobisty monitor wolnych miejsc)"
+REQUIRED_ENV = ("BRATERSTWO_EMAIL", "BRATERSTWO_PASSWORD", "NTFY_TOPIC")
 
 SPACES_RE = re.compile(r"\((>?\s*\d+)\)")
 
 
+class LoginFailed(Exception):
+    pass
+
+
 def log(msg):
-    print(f"[{datetime.now(WARSAW):%Y-%m-%d %H:%M}] {msg}", flush=True)
-
-
-def should_skip_for_dst():
-    """GitHub cron działa w UTC. Uruchamiamy oba warianty i pomijamy ten, który nie pasuje do bieżącego czasu."""
-    schedule = (os.environ.get("SCHEDULE") or "").strip()
-    if not schedule:
-        return False  # uruchomienie ręczne
-    offset_h = datetime.now(WARSAW).utcoffset().total_seconds() / 3600
-    if schedule == CRON_WINTER and offset_h != 1:
-        return True
-    if schedule == CRON_SUMMER and offset_h != 2:
-        return True
-    return False
+    print(f"[{datetime.now(WARSAW):%Y-%m-%d %H:%M:%S}] {msg}", flush=True)
 
 
 def notify(message, title="Braterstwo", priority="high", tags="dart"):
@@ -96,7 +90,7 @@ def is_logged_out(resp):
 
 
 def parse_waldorffa(html):
-    """Zwraca (lista_terminów, czy_znaleziono_sekcję). Termin: dict(name, date, time, spaces, free, cls)."""
+    """Zwraca (lista_terminów, czy_znaleziono_sekcję). Termin: dict(name, date, time, spaces, free, mine, cls)."""
     soup = BeautifulSoup(html, "html.parser")
     heading = soup.find(id=SECTION_ID)
     if heading is None:
@@ -139,49 +133,100 @@ def parse_waldorffa(html):
     return results, True
 
 
-def main():
-    if should_skip_for_dst():
-        log("Pomijam: ten wariant harmonogramu nie pasuje do bieżącego czasu (letni/zimowy).")
-        return 0
-
-    session = requests.Session()
-    session.headers["User-Agent"] = "Mozilla/5.0 (osobisty monitor wolnych miejsc; 5x dziennie)"
-
-    try:
+def fetch_terms(session):
+    """Pobiera /szkolenia. Jeśli sesja wygasła, loguje się ponownie.
+    Zwraca (lista_terminów, czy_znaleziono_sekcję)."""
+    resp = session.get(f"{BASE}/szkolenia", timeout=30)
+    resp.raise_for_status()
+    if is_logged_out(resp):
+        log("Sesja wygasła, loguję ponownie.")
         login(session)
         resp = session.get(f"{BASE}/szkolenia", timeout=30)
         resp.raise_for_status()
         if is_logged_out(resp):
-            notify("Nie udało się zalogować na braterstwo.eu – sprawdź e-mail/hasło w GitHub Secrets.",
-                   title="Braterstwo: błąd logowania", priority="default", tags="warning")
-            return 1
-    except Exception as e:  # sieć, zmiana strony itp.
-        log(f"Błąd: {e}")
-        notify(f"Monitor Waldorffa: błąd ({type(e).__name__}). Sprawdź log w GitHub Actions.",
-               title="Braterstwo: błąd", priority="default", tags="warning")
-        return 1
+            raise LoginFailed("nie udało się zalogować")
+    return parse_waldorffa(resp.text)
 
-    terms, section_found = parse_waldorffa(resp.text)
+
+def report_error(state, text, title):
+    """Loguje błąd. Powiadomienie wysyła tylko przy pierwszym błędzie z serii,
+    żeby awaria strony nie generowała powiadomienia co 2 minuty."""
+    log(text)
+    if not state["error"]:
+        notify(text, title=title, priority="default", tags="warning")
+    state["error"] = True
+
+
+def slot_key(t):
+    return f"{t['date']} {t['time']}"
+
+
+def check_once(session, state):
+    try:
+        terms, section_found = fetch_terms(session)
+    except LoginFailed:
+        report_error(state, "Nie udało się zalogować na braterstwo.eu – sprawdź e-mail/hasło w zmiennych środowiskowych.",
+                     "Braterstwo: błąd logowania")
+        return
+    except Exception as e:  # sieć, zmiana strony itp.
+        report_error(state, f"Monitor Waldorffa: błąd ({type(e).__name__}). Sprawdź log.", "Braterstwo: błąd")
+        return
+
     if not section_found:
-        notify("Nie znalazłem sekcji 'Szkolenia kolekcjonerskie' – strona mogła się zmienić.",
-               title="Braterstwo: błąd", priority="default", tags="warning")
-        return 1
+        report_error(state, "Nie znalazłem sekcji 'Szkolenia kolekcjonerskie' – strona mogła się zmienić.",
+                     "Braterstwo: błąd")
+        return
+    state["error"] = False
 
     for t in terms:
         log(f"{t['name']} {t['date']} {t['time']} | miejsca: {t['spaces']} | {t['cls']}")
 
     free = [t for t in terms if t["free"]]
-    if free:
-        lines = [f"{t['date']}, {t['time']}, miejsca: {t['spaces']}" for t in free]
+    free_keys = {slot_key(t) for t in free}
+    # Powiadamiamy tylko o terminach, o których jeszcze nie powiadomiliśmy.
+    # Termin, który znowu się zapełni, wypada z listy – jeśli się zwolni, powiadomimy ponownie.
+    alerted_now = state["alerted"] & free_keys
+    new = [t for t in free if slot_key(t) not in alerted_now]
+    if new:
+        lines = [f"{t['date']}, {t['time']}, miejsca: {t['spaces']}" for t in new]
         notify("Kolekcja Waldorffa:\n" + "\n".join(lines), title="WOLNE miejsce – Waldorffa!")
-    else:
+        # Zapisujemy dopiero po udanym wysłaniu, żeby nieudane powiadomienie ponowić przy następnym sprawdzeniu
+        alerted_now |= {slot_key(t) for t in new}
+    state["alerted"] = alerted_now
+    if free and not new:
+        log("Wolne terminy bez zmian – już powiadomiono.")
+    if not free:
         log(f"Brak wolnych miejsc na Waldorffa ({len(terms)} terminów, wszystkie zajęte).")
         if os.environ.get("TEST_NOTIFY") == "1":
             dates = ", ".join(t["date"].split(":")[0] for t in terms) or "brak terminów"
             notify(f"TEST: brak wolnych miejsc na Kolekcji Waldorffa. Terminy: {dates}",
                    title="Braterstwo – test", priority="default", tags="test_tube")
-    return 0
+
+
+def main():
+    missing = [v for v in REQUIRED_ENV if not os.environ.get(v)]
+    if missing:
+        log(f"Brak zmiennych środowiskowych: {', '.join(missing)}")
+        return 1
+
+    session = requests.Session()
+    session.headers["User-Agent"] = USER_AGENT
+    state = {"error": False, "alerted": set()}
+
+    log(f"Monitor działa, sprawdzam co {CHECK_INTERVAL} s. Przerwij Ctrl+C.")
+    while True:
+        started = time.monotonic()
+        try:
+            check_once(session, state)
+        except Exception as e:  # np. ntfy niedostępny – pętla ma działać dalej
+            log(f"Nieoczekiwany błąd: {type(e).__name__}: {e}")
+        # Odejmujemy czas trwania sprawdzenia, żeby odstępy były równe, co ~CHECK_INTERVAL
+        time.sleep(max(0.0, CHECK_INTERVAL - (time.monotonic() - started)))
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    try:
+        sys.exit(main())
+    except KeyboardInterrupt:
+        log("Zatrzymano.")
+        sys.exit(0)
